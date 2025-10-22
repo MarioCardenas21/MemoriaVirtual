@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Simulador de Paginación y TLB</title>
+<style>
+body { background:#0f172a; color:#e2e8f0; font-family:"Segoe UI", sans-serif; margin:0 }
+header { background:#1e293b; padding:15px; text-align:center; font-size:1.2em; font-weight:600 }
+main { max-width:800px; margin:20px auto; background:#1e293b; border-radius:10px; padding:20px }
+label { font-size:.9em; color:#cbd5e1 }
+input, select, button { padding:8px; border-radius:6px; border:none; margin-top:4px }
+input, select { width:100% }
+button { background:#2563eb; color:white; margin-top:10px; cursor:pointer }
+button:hover { background:#1d4ed8 }
+button.secondary { background:#334155 }
+.section { margin-top:20px }
+.memory, .tlb { display:flex; gap:10px; margin-top:10px; flex-wrap:wrap }
+.box { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px; width:70px; text-align:center }
+.box span { display:block; font-size:1.2em; margin-bottom:4px }
+#log { background:#0f172a; border:1px solid #334155; padding:10px; height:160px; overflow-y:auto; border-radius:8px; font-size:.9em; margin-top:10px; white-space:pre-line }
+.row { display:grid; grid-template-columns:1fr 1fr; gap:12px }
+.controls { display:flex; gap:8px; flex-wrap:wrap }
+.badge { display:inline-block; padding:2px 8px; border:1px solid #334155; border-radius:999px; font-size:.8em; color:#cbd5e1 }
+.badge.ok { border-color:#10b981; color:#10b981 }
+.badge.warn { border-color:#f59e0b; color:#f59e0b }
+.badge.err { border-color:#ef4444; color:#ef4444 }
+.status { display:flex; align-items:center; gap:8px; margin-top:8px }
+</style>
+</head>
+<body>
+<header>💾 Simulador de Paginación y TLB</header>
+<main>
+  <p>
+    Este simulador muestra cómo el sistema operativo gestiona la <b>memoria virtual</b> con <b>paginación</b> y una
+    <b>TLB</b> (caché de traducciones). Cada número es una <b>página</b>. Si no está en memoria, ocurre un
+    <span class="badge err">fallo de página</span> y se carga en un marco. La TLB guarda traducciones recientes para ir más rápido.
+  </p>
+
+  <div class="section">
+    <div class="row">
+      <div>
+        <label>Cadena de referencias (páginas separadas por coma):</label>
+        <input id="refs" value="0,1,2,3,0,1,4,0,1,2,3,4" />
+      </div>
+      <div>
+        <label>Velocidad (ms por paso):</label>
+        <input id="speed" type="number" value="450" min="100" max="3000" />
+      </div>
+    </div>
+  </div>
+
+  <div class="section row">
+    <div>
+      <label>Número de marcos (espacios en memoria física):</label>
+      <input id="frames" type="number" value="3" min="1" max="10" />
+    </div>
+    <div>
+      <label>Tamaño del TLB (traducciones rápidas):</label>
+      <input id="tlbsize" type="number" value="2" min="0" max="10" />
+    </div>
+  </div>
+
+  <div class="section">
+    <label>Política de reemplazo:</label>
+    <select id="policy">
+      <option value="FIFO">FIFO</option>
+      <option value="LRU">LRU (simple)</option>
+    </select>
+  </div>
+
+  <div class="section controls">
+    <button id="btnStart">Iniciar ▶</button>
+    <button id="btnStep" class="secondary">Paso ⏭️</button>
+    <button id="btnPlay">Play ⏵</button>
+    <button id="btnPause" class="secondary" disabled>Pausa ⏸</button>
+    <button id="btnReset">Reiniciar 🔄</button>
+    <div class="status">
+      <span class="badge" id="statusRun">Estado: listo</span>
+      <span class="badge ok" id="statHits">TLB hits: 0</span>
+      <span class="badge warn" id="statFaults">Fallos de página: 0</span>
+    </div>
+  </div>
+
+  <div class="section">
+    <h3>Memoria física (marcos):</h3>
+    <div id="memory" class="memory"></div>
+  </div>
+
+  <div class="section">
+    <h3>TLB (traducciones rápidas):</h3>
+    <div id="tlb" class="tlb"></div>
+  </div>
+
+  <div class="section">
+    <h3>Registro de eventos:</h3>
+    <div id="log"></div>
+  </div>
+</main>
+
+<script>
+let refs = [];
+let idx = 0;
+let frames = [];
+let tlb = [];
+let frameLimit = 3;
+let tlbLimit = 2;
+let policy = "FIFO";
+let tick = 0;
+let faults = 0;
+let hits = 0;
+
+let timer = null;   // para Play/Pausa
+let running = false;
+
+// --- Render ---
+function render() {
+  const memDiv = document.getElementById("memory");
+  const tlbDiv = document.getElementById("tlb");
+  memDiv.innerHTML = frames
+    .map((p, i) => `<div class='box'><span>${p ?? "—"}</span>F${i}</div>`)
+    .join("");
+  tlbDiv.innerHTML = tlb
+    .map((t, i) => `<div class='box'><span>${t.page}</span>M${t.frame}</div>`)
+    .join("");
+
+  document.getElementById("statFaults").textContent = `Fallos de página: ${faults}`;
+  document.getElementById("statHits").textContent = `TLB hits: ${hits}`;
+}
+
+function writeLog(msg) {
+  const l = document.getElementById("log");
+  l.textContent = `[Paso ${tick}] ${msg}\n` + l.textContent;
+}
+
+function setStatus(text) {
+  document.getElementById("statusRun").textContent = `Estado: ${text}`;
+}
+
+function reset(allInputs = true) {
+  if (timer) { clearInterval(timer); timer = null; }
+  running = false;
+  document.getElementById("btnPause").disabled = true;
+  document.getElementById("btnPlay").disabled = false;
+
+  if (allInputs) {
+    refs = document.getElementById("refs").value.split(",").map(x => x.trim()).filter(Boolean).map(Number);
+    frameLimit = parseInt(document.getElementById("frames").value);
+    tlbLimit = parseInt(document.getElementById("tlbsize").value);
+    policy = document.getElementById("policy").value;
+  }
+
+  idx = 0;
+  frames = Array(frameLimit).fill(null);
+  tlb = [];
+  tick = 0;
+  faults = 0;
+  hits = 0;
+  document.getElementById("log").textContent = "";
+  setStatus("listo");
+  render();
+}
+
+function start() {
+  reset(true);
+  writeLog("🚀 Simulación iniciada. Usa Paso o Play para avanzar.");
+  setStatus("iniciada");
+}
+
+// --- Núcleo de un paso ---
+function step() {
+  if (idx >= refs.length) {
+    writeLog("✅ Fin de la cadena.");
+    stopAuto();
+    setStatus("finalizada");
+    return;
+  }
+
+  const page = refs[idx];
+  tick++;
+
+  // 1) Buscar en TLB
+  const tHit = tlb.find(e => e.page === page);
+  if (tHit) {
+    hits++;
+    writeLog(`✅ TLB HIT: página ${page} ya está en el marco ${tHit.frame}`);
+    idx++;
+    render();
+    return;
+  }
+
+  // 2) Buscar en memoria
+  const fIdx = frames.indexOf(page);
+  if (fIdx !== -1) {
+    writeLog(`⚡ Memoria HIT: página ${page} estaba en el marco ${fIdx}`);
+    addToTLB(page, fIdx);
+    idx++;
+    render();
+    return;
+  }
+
+  // 3) Fallo de página → cargar
+  faults++;
+  let replaceIndex = frames.indexOf(null);
+  if (replaceIndex === -1) {
+    if (policy === "FIFO") {
+      // Reemplazo FIFO simple: rotación por tick
+      replaceIndex = (tick - 1) % frameLimit;
+    } else {
+      // LRU (simple): expulsar el marco 0 (didáctico)
+      replaceIndex = 0;
+    }
+  }
+  const old = frames[replaceIndex];
+  frames[replaceIndex] = page;
+  addToTLB(page, replaceIndex);
+
+  writeLog(`❌ Fallo de página: cargando ${page} en marco ${replaceIndex}` + (old !== null ? ` (sale ${old})` : ""));
+  idx++;
+  render();
+}
+
+function addToTLB(page, frame) {
+  if (tlbLimit <= 0) return;
+  const pos = tlb.findIndex(e => e.page === page);
+  if (pos !== -1) { tlb[pos].frame = frame; return; }
+  if (tlb.length >= tlbLimit) tlb.shift(); // reemplazo TLB tipo cola (didáctico)
+  tlb.push({ page, frame });
+}
+
+// --- Auto run ---
+function playAuto() {
+  if (running) return;
+  const speed = Math.max(100, parseInt(document.getElementById("speed").value) || 450);
+  running = true;
+  setStatus("reproduciendo");
+  document.getElementById("btnPause").disabled = false;
+  document.getElementById("btnPlay").disabled = true;
+
+  // Si aún no se inició, arrancar con los inputs actuales
+  if (idx === 0 && document.getElementById("log").textContent === "") {
+    start();
+  }
+
+  timer = setInterval(() => {
+    if (idx >= refs.length) {
+      writeLog("✅ Fin de la cadena.");
+      stopAuto();
+      setStatus("finalizada");
+      return;
+    }
+    step();
+  }, speed);
+}
+
+function pauseAuto() {
+  if (!running) return;
+  if (timer) { clearInterval(timer); timer = null; }
+  running = false;
+  setStatus("pausada");
+  document.getElementById("btnPause").disabled = true;
+  document.getElementById("btnPlay").disabled = false;
+}
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  running = false;
+  document.getElementById("btnPause").disabled = true;
+  document.getElementById("btnPlay").disabled = false;
+}
+
+// --- Eventos UI ---
+document.getElementById("btnStart").onclick = start;
+document.getElementById("btnStep").onclick = step;
+document.getElementById("btnPlay").onclick = playAuto;
+document.getElementById("btnPause").onclick = pauseAuto;
+document.getElementById("btnReset").onclick = () => reset(true);
+
+// init
+reset(true);
+</script>
+</body>
+</html>
